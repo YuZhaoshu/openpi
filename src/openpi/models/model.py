@@ -162,6 +162,8 @@ def preprocess_observation(
     for key in image_keys:
         image = observation.images[key]
         if image.shape[1:3] != image_resolution:
+            # Resize the image to the expected resolution. 
+            # This is necessary because the model expects a fixed image size.
             logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
             image = image_tools.resize_with_pad(image, *image_resolution)
 
@@ -170,6 +172,7 @@ def preprocess_observation(
             image = image / 2.0 + 0.5
 
             transforms = []
+            # 训练时图像增强：随机裁剪、旋转、颜色抖动等。wrist camera 视角不做裁剪和旋转。
             if "wrist" not in key:
                 height, width = image.shape[1:3]
                 transforms += [

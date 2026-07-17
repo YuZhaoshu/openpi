@@ -140,32 +140,46 @@ def train_step(
     state: training_utils.TrainState,
     batch: tuple[_model.Observation, _model.Actions],
 ) -> tuple[training_utils.TrainState, dict[str, at.Array]]:
+    # state 里模型结构和参数是分开的。这里把它们重新拼成一个真正可调用的模型对象。
     model = nnx.merge(state.model_def, state.params)
+    # model.train() 类似 PyTorch 的 model.train()，告诉模型当前是训练模式。
+    # 比如图像增强、dropout、某些 normalization 行为会依赖这个标志。
     model.train()
 
     @at.typecheck
     def loss_fn(
         model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
     ):
+        # model.compute_loss() 是模型的前向计算函数，返回每个样本的 loss，train=True 表示训练模式。
         chunked_loss = model.compute_loss(rng, observation, actions, train=True)
         return jnp.mean(chunked_loss)
 
+    # JAX 的随机数是显式传递的。外面传进来的 rng 固定，但这里把 state.step 混进去，所以每一步的随机数都不同。
     train_rng = jax.random.fold_in(rng, state.step)
     observation, actions = batch
 
     # Filter out frozen params.
+    # 通过 config.trainable_filter 筛选出需要训练的参数，其他参数不计算梯度。
     diff_state = nnx.DiffState(0, config.trainable_filter)
+    # jax.value_and_grad() 会返回 loss 和 loss 对参数的梯度。argnums=diff_state 表示只对 diff_state 里的参数计算梯度。
     loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
 
+    # 这三行就是 Optax 版的 optimizer.step()：
+    # 只取可训练参数。
     params = state.params.filter(config.trainable_filter)
+    # 用梯度、旧优化器状态、当前参数，算出参数更新量 updates 和新的优化器状态。
+    # 优化器来自 [optimizer.py (line 105)]，默认是 AdamW，并且先做 gradient clipping
     updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
+    # 把更新量加到参数上，得到新参数。
     new_params = optax.apply_updates(params, updates)
 
     # Update the model in place and return the new full state.
-    nnx.update(model, new_params)
-    new_params = nnx.state(model)
+    nnx.update(model, new_params) # 把更新后的可训练参数塞回模型对象。
+    new_params = nnx.state(model) # 重新提取完整参数状态，包括冻结参数和已更新参数。
 
+    # 用 dataclasses.replace 造一个新的 state，step+1，params 换成新参数，opt_state 换成新优化器状态
     new_state = dataclasses.replace(state, step=state.step + 1, params=new_params, opt_state=new_opt_state)
+    # 如果配置里启用了 EMA, 那就额外维护一份滑动平均权重。我们当前 low-mem LIBERO smoke 配置里 ema_decay=None，所以这块不会执行。
     if state.ema_decay is not None:
         new_state = dataclasses.replace(
             new_state,
@@ -192,9 +206,11 @@ def train_step(
 
 
 def main(config: _config.TrainConfig):
+    # Initialize logging.
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 
+    # Check that the batch size is divisible by the number of devices.
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(
             f"Batch size {config.batch_size} must be divisible by the number of devices {jax.device_count()}."
@@ -205,49 +221,55 @@ def main(config: _config.TrainConfig):
     rng = jax.random.key(config.seed)
     train_rng, init_rng = jax.random.split(rng)
 
+    # mesh 是设备拓扑。单卡时就是一个 GPU。
+    # data_sharding 表示数据 batch 维度按 DATA_AXIS 切分。
+    # replicated_sharding 表示复制到所有设备，不切分。
     mesh = sharding.make_mesh(config.fsdp_devices)
     data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
 
     checkpoint_manager, resuming = _checkpoints.initialize_checkpoint_dir(
         config.checkpoint_dir,
-        keep_period=config.keep_period,
+        keep_period=config.keep_period, # 保留某些周期性 checkpoint
         overwrite=config.overwrite,
-        resume=config.resume,
+        resume=config.resume, # 从已有 checkpoint 续训
     )
+    # 初始化 wandb，resuming 表示是否从上次训练中断点恢复训练。
     init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
 
     data_loader = _data_loader.create_data_loader(
         config,
         sharding=data_sharding,
         shuffle=True,
-    )
-    data_iter = iter(data_loader)
-    batch = next(data_iter)
+    ) # 训练数据入口
+    data_iter = iter(data_loader) # 创建迭代器
+    batch = next(data_iter) # 获取第一个 batch
     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
 
     # Log images from first batch to sanity check.
     images_to_log = [
-        wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
+        wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1)) # 把多路相机图像横向拼接，并包装成 wandb 可视化图片
         for i in range(min(5, len(next(iter(batch[0].images.values())))))
     ]
     wandb.log({"camera_views": images_to_log}, step=0)
 
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
-    jax.block_until_ready(train_state)
+    jax.block_until_ready(train_state) # JAX 是异步执行的。很多操作提交给 GPU 后 Python 会继续往下走。block_until_ready() 强制等待 GPU 真的完成。这样后面的日志时间和错误位置更准确。
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
-    if resuming:
+    if resuming: # 如果是续训，恢复状态
         train_state = _checkpoints.restore_state(checkpoint_manager, train_state, data_loader)
 
+    # JIT 编译 train_step
     ptrain_step = jax.jit(
-        functools.partial(train_step, config),
-        in_shardings=(replicated_sharding, train_state_sharding, data_sharding),
-        out_shardings=(train_state_sharding, replicated_sharding),
-        donate_argnums=(1,),
-    )
+        # train_step 是训练的核心函数，负责计算 loss、梯度和更新模型参数。functools.partial 用于固定 config 参数。
+        functools.partial(train_step, config), 
+        in_shardings=(replicated_sharding, train_state_sharding, data_sharding), # in_shardings 表示输入怎么分布
+        out_shardings=(train_state_sharding, replicated_sharding), # out_shardings 表示输出怎么分布
+        donate_argnums=(1,), # 允许 JAX 复用旧 train_state 的内存来存新 train_state
+    ) # jax.jit(...): 意思是把 Python 函数编译成 XLA 计算图，让它在 GPU 上高效执行。
 
-    start_step = int(train_state.step)
+    start_step = int(train_state.step) # 允许resume
     pbar = tqdm.tqdm(
         range(start_step, config.num_train_steps),
         initial=start_step,
@@ -255,9 +277,10 @@ def main(config: _config.TrainConfig):
         dynamic_ncols=True,
     )
 
-    infos = []
+    infos = [] # infos 用来临时存多个 step 的日志，例如 loss、grad_norm
     for step in pbar:
         with sharding.set_mesh(mesh):
+            # 这一行是训练的核心，调用 ptrain_step 进行一次训练。train_rng 是随机数种子，train_state 是当前模型状态，batch 是当前训练数据。
             train_state, info = ptrain_step(train_rng, train_state, batch)
         infos.append(info)
         if step % config.log_interval == 0:
@@ -267,8 +290,10 @@ def main(config: _config.TrainConfig):
             pbar.write(f"Step {step}: {info_str}")
             wandb.log(reduced_info, step=step)
             infos = []
+        # 每步训练后都要获取下一个 batch
         batch = next(data_iter)
 
+        # 固定间隔/最后一步保存 checkpoint
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
 
